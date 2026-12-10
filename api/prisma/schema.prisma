@@ -1,0 +1,167 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id           String       @id @default(cuid())
+  email        String       @unique
+  name         String
+  passwordHash String
+  role         String       @default("ADMIN")
+  sessions     Session[]
+  activity     ActivityLog[]
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  tokenHash String   @unique
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+}
+
+model Photograph {
+  id             String              @id @default(cuid())
+  title          String
+  slug           String              @unique
+  description    String?
+  caption        String?
+  altText        String?
+  location       String?
+  locationPublic Boolean             @default(false)
+  captureDate    DateTime?
+  camera         String?
+  lens           String?
+  featured       Boolean             @default(false)
+  status         String              @default("DRAFT")
+  downloadable   Boolean             @default(false)
+  fileHash       String?             @unique
+  originalUrl    String
+  displayUrl     String
+  thumbnailUrl   String
+  originalName   String
+  mimeType       String
+  width          Int?
+  height         Int?
+  sizeBytes      Int
+  categoryId     String?
+  category       Category?           @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  tags           PhotographTag[]
+  collections    CollectionPhotograph[]
+  deletedAt      DateTime?
+  createdAt      DateTime            @default(now())
+  updatedAt      DateTime            @updatedAt
+
+  @@index([status, createdAt])
+  @@index([featured])
+  @@index([categoryId])
+}
+
+model Category {
+  id          String       @id @default(cuid())
+  name        String       @unique
+  slug        String       @unique
+  coverUrl    String?
+  photographs Photograph[]
+  createdAt   DateTime     @default(now())
+  updatedAt   DateTime     @updatedAt
+}
+
+model Tag {
+  id          String           @id @default(cuid())
+  name        String           @unique
+  slug        String           @unique
+  photographs PhotographTag[]
+}
+
+model PhotographTag {
+  photographId String
+  tagId        String
+  photograph   Photograph @relation(fields: [photographId], references: [id], onDelete: Cascade)
+  tag          Tag        @relation(fields: [tagId], references: [id], onDelete: Cascade)
+  @@id([photographId, tagId])
+}
+
+model Collection {
+  id          String                 @id @default(cuid())
+  name        String
+  slug        String                 @unique
+  description String?
+  coverUrl    String?
+  published   Boolean                @default(false)
+  photographs CollectionPhotograph[]
+  createdAt   DateTime               @default(now())
+  updatedAt   DateTime               @updatedAt
+}
+
+model CollectionPhotograph {
+  collectionId String
+  photographId String
+  position     Int        @default(0)
+  collection   Collection @relation(fields: [collectionId], references: [id], onDelete: Cascade)
+  photograph   Photograph @relation(fields: [photographId], references: [id], onDelete: Cascade)
+  @@id([collectionId, photographId])
+  @@index([collectionId, position])
+}
+
+model ContactMessage {
+  id        String   @id @default(cuid())
+  name      String
+  email     String
+  subject   String?
+  message   String
+  read      Boolean  @default(false)
+  createdAt DateTime @default(now())
+}
+
+model SiteSettings {
+  id               String   @id @default("main")
+  siteName         String   @default("ATYPICAL LIGHTS")
+  tagline          String?
+  aboutText        String?
+  contactEmail     String?
+  heroPhotographId String?
+  seoTitle         String?
+  seoDescription   String?
+  seoKeywords      String?
+  seoImageUrl      String?
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+}
+
+model SocialLink {
+  id       String @id @default(cuid())
+  platform String
+  url      String
+  position Int    @default(0)
+}
+
+model ActivityLog {
+  id        String   @id @default(cuid())
+  action    String
+  details   String?
+  userId    String?
+  user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  createdAt DateTime @default(now())
+  @@index([createdAt])
+}
+
+model MediaAsset {
+  id           String   @id @default(cuid())
+  fileName     String
+  url          String
+  thumbnailUrl String?
+  mimeType     String
+  sizeBytes    Int
+  width        Int?
+  height       Int?
+  createdAt    DateTime @default(now())
+}
