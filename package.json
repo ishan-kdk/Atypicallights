@@ -1,0 +1,7 @@
+{
+  "dependencies": {
+    "@react-spring/web": "^10.1.2",
+    "@vercel/analytics": "^2.0.1",
+    "hookjs": "^0.1.2"
+  }
+}
