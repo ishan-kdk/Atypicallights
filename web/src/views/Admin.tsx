@@ -19,8 +19,6 @@ type Photo = {
   status: "DRAFT" | "PUBLISHED" | "TRASHED";
   featured: boolean;
   downloadable?: boolean;
-  deletedAt?: string | null;
-  originalUrl?: string;
   displayUrl: string;
   thumbnailUrl: string;
   originalName?: string;
@@ -28,6 +26,7 @@ type Photo = {
   sizeBytes?: number;
   width?: number | null;
   height?: number | null;
+  deletedAt?: string | null;
   createdAt?: string;
 };
 type Category = { id: string; name: string; slug: string; coverUrl?: string | null; _count?: { photographs: number } };
@@ -87,8 +86,8 @@ const emptySettings: Settings = {
 const adminPages = [
   { path: "/admin", label: "Overview", end: true },
   { path: "/admin/photographs", label: "Photographs" },
-  { path: "/admin/trash", label: "Trash" },
   { path: "/admin/upload", label: "Upload Photos" },
+  { path: "/admin/trash", label: "Trash" },
   { path: "/admin/categories", label: "Categories" },
   { path: "/admin/collections", label: "Collections" },
   { path: "/admin/media", label: "Media Library" },
@@ -179,8 +178,8 @@ function Admin() {
         <Routes>
           <Route index element={<DashboardPage />} />
           <Route path="photographs" element={<PhotographsPage />} />
-          <Route path="trash" element={<TrashPage />} />
           <Route path="upload" element={<UploadPage />} />
+          <Route path="trash" element={<TrashPage />} />
           <Route path="categories" element={<CategoriesPage />} />
           <Route path="collections" element={<CollectionsPage />} />
           <Route path="media" element={<MediaPage />} />
@@ -205,7 +204,9 @@ function DashboardPage() {
   }
 
   useEffect(() => {
-    loadDashboard().catch((loadError) => setError(messageFrom(loadError)));
+    api<Dashboard>("/api/admin/dashboard")
+      .then(setDashboard)
+      .catch((loadError) => setError(messageFrom(loadError)));
   }, []);
 
   return (
@@ -291,35 +292,29 @@ function PhotoTable({ photos, onChanged }: { photos: Photo[]; onChanged?: () => 
 function PhotographsPage() {
   const [photos, setPhotos] = useState<Photo[]>([]);
   const [filter, setFilter] = useState("all");
-  const [editing, setEditing] = useState<Photo | null>(null);
   const [categories, setCategories] = useState<Category[]>([]);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [searchParams, setSearchParams] = useSearchParams();
   const editId = searchParams.get("edit");
+  const editing = editId ? photos.find((item) => item.id === editId) ?? null : null;
 
   async function loadPhotos() {
     const query = filter === "all" ? "" : `&status=${filter}`;
-    const result = await api<{ items: Photo[] }>(`/api/photos?pageSize=100&scope=admin${query}`);
+    const result = await api<{ items: Photo[] }>(`/api/admin/photos?pageSize=100${query}`);
     setPhotos(result.items);
   }
 
   useEffect(() => {
-    loadPhotos().catch((loadError) => setError(messageFrom(loadError)));
+    const query = filter === "all" ? "" : `&status=${filter}`;
+    api<{ items: Photo[] }>(`/api/admin/photos?pageSize=100${query}`)
+      .then((result) => setPhotos(result.items))
+      .catch((loadError) => setError(messageFrom(loadError)));
   }, [filter]);
 
   useEffect(() => {
     api<{ items: Category[] }>("/api/categories").then(({ items }) => setCategories(items)).catch((loadError) => setError(messageFrom(loadError)));
   }, []);
-
-  useEffect(() => {
-    if (!editId) return;
-    const photo = photos.find((item) => item.id === editId);
-    if (photo) {
-      setEditing(photo);
-      setSearchParams({}, { replace: true });
-    }
-  }, [editId, photos, setSearchParams]);
 
   async function savePhoto(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -340,7 +335,7 @@ function PhotographsPage() {
     setSaving(true);
     try {
       await api(`/api/photos/${editing.id}`, { method: "PUT", body: JSON.stringify(body) });
-      setEditing(null);
+      setSearchParams({}, { replace: true });
       setError("");
       await loadPhotos();
     } catch (saveError) {
@@ -351,18 +346,18 @@ function PhotographsPage() {
   }
 
   return (
-    <AdminPage title="Photographs">
+    <AdminPage title="Photographs" actions={<Link className="table-action" to="/admin/trash">View trash</Link>}>
       <Notice error={error} />
       <div className="admin-toolbar">
         <label>Show
           <select value={filter} onChange={(event) => setFilter(event.target.value)}>
-            <option value="all">Active photographs</option><option value="DRAFT">Drafts</option><option value="PUBLISHED">Published</option>
+            <option value="all">All photographs</option><option value="DRAFT">Drafts</option><option value="PUBLISHED">Published</option>
           </select>
         </label>
       </div>
       {photos.length ? <PhotoTable photos={photos} onChanged={() => loadPhotos().catch((loadError) => setError(messageFrom(loadError)))} /> : <p className="admin-empty">No photographs in this view.</p>}
       {editing && <section className="admin-editor">
-        <div className="admin-editor-heading"><h2>Edit photograph</h2><button className="table-action" onClick={() => setEditing(null)}>Close</button></div>
+        <div className="admin-editor-heading"><h2>Edit photograph</h2><button className="table-action" onClick={() => setSearchParams({}, { replace: true })}>Close</button></div>
         <SettingsEditor onSubmit={savePhoto} saving={saving}>
           <label>Title<input name="title" defaultValue={editing.title} required maxLength={160} /></label>
           <label>Description<textarea name="description" defaultValue={editing.description || ""} maxLength={5000} /></label>
@@ -375,52 +370,6 @@ function PhotographsPage() {
           <label className="admin-checkbox"><input type="checkbox" name="featured" defaultChecked={editing.featured} /> Featured photograph</label>
         </SettingsEditor>
       </section>}
-    </AdminPage>
-  );
-}
-
-function TrashPage() {
-  const [photos, setPhotos] = useState<Photo[]>([]);
-  const [error, setError] = useState("");
-  const [success, setSuccess] = useState("");
-  const [busyId, setBusyId] = useState("");
-
-  async function loadTrash() {
-    const response = await api<{ items: Photo[] }>("/api/photos?pageSize=100&scope=admin&status=TRASHED");
-    setPhotos(response.items);
-  }
-
-  useEffect(() => {
-    loadTrash().catch((loadError) => setError(messageFrom(loadError)));
-  }, []);
-
-  async function removePermanently(photo: Photo) {
-    if (!window.confirm(`Permanently delete "${photo.title}" and its uploaded files? This cannot be undone.`)) return;
-    setBusyId(photo.id);
-    setError("");
-    setSuccess("");
-    try {
-      await api(`/api/photos/${photo.id}/permanent`, { method: "DELETE" });
-      setSuccess(`"${photo.title}" was permanently deleted.`);
-      await loadTrash();
-    } catch (deleteError) {
-      setError(messageFrom(deleteError));
-    } finally {
-      setBusyId("");
-    }
-  }
-
-  return (
-    <AdminPage title="Trash">
-      <Notice error={error} success={success} />
-      {photos.length ? <div className="admin-table"><div className="admin-table-scroll"><table>
-        <thead><tr><th>Image</th><th>Title</th><th>Trashed</th><th>Actions</th></tr></thead>
-        <tbody>{photos.map((photo) => <tr key={photo.id}>
-          <td><img src={photo.thumbnailUrl} alt="" /></td><td>{photo.title}</td>
-          <td>{photo.deletedAt ? new Date(photo.deletedAt).toLocaleDateString() : "—"}</td>
-          <td className="admin-actions"><button disabled={busyId === photo.id} onClick={() => removePermanently(photo)}>Delete permanently</button></td>
-        </tr>)}</tbody>
-      </table></div></div> : <p className="admin-empty">Trash is empty.</p>}
     </AdminPage>
   );
 }
@@ -562,6 +511,110 @@ function UploadPage() {
   );
 }
 
+function TrashPage() {
+  const [photos, setPhotos] = useState<Photo[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [busyId, setBusyId] = useState("");
+  const [emptying, setEmptying] = useState(false);
+  const [error, setError] = useState("");
+  const [success, setSuccess] = useState("");
+
+  async function loadTrash() {
+    const result = await api<{ items: Photo[] }>("/api/admin/trash");
+    setPhotos(result.items);
+  }
+
+  useEffect(() => {
+    api<{ items: Photo[] }>("/api/admin/trash")
+      .then((result) => setPhotos(result.items))
+      .catch((loadError) => setError(messageFrom(loadError)))
+      .finally(() => setLoading(false));
+  }, []);
+
+  async function restorePhoto(photo: Photo) {
+    setError("");
+    setSuccess("");
+    setBusyId(photo.id);
+    try {
+      await api(`/api/admin/trash/${photo.id}/restore`, { method: "PATCH", body: "{}" });
+      setSuccess(`Restored "${photo.title}" to drafts.`);
+      await loadTrash();
+    } catch (restoreError) {
+      setError(messageFrom(restoreError));
+    } finally {
+      setBusyId("");
+    }
+  }
+
+  async function deletePermanently(photo: Photo) {
+    if (!window.confirm(`Permanently delete "${photo.title}"? This removes the image files and cannot be undone.`)) return;
+    setError("");
+    setSuccess("");
+    setBusyId(photo.id);
+    try {
+      await api(`/api/admin/trash/${photo.id}`, { method: "DELETE" });
+      setSuccess(`Permanently deleted "${photo.title}".`);
+      await loadTrash();
+    } catch (deleteError) {
+      setError(messageFrom(deleteError));
+    } finally {
+      setBusyId("");
+    }
+  }
+
+  async function emptyTrash() {
+    if (!window.confirm(`Permanently delete all ${photos.length} trashed photograph${photos.length === 1 ? "" : "s"}? This cannot be undone.`)) return;
+    setError("");
+    setSuccess("");
+    setEmptying(true);
+    try {
+      const result = await api<{ deleted: number }>("/api/admin/trash", { method: "DELETE" });
+      setSuccess(`Permanently deleted ${result.deleted} photograph${result.deleted === 1 ? "" : "s"}.`);
+      await loadTrash();
+    } catch (emptyError) {
+      setError(messageFrom(emptyError));
+    } finally {
+      setEmptying(false);
+    }
+  }
+
+  return (
+    <AdminPage
+      title="Trash"
+      actions={photos.length > 0 ? (
+        <button type="button" className="button danger-button" disabled={emptying || Boolean(busyId)} onClick={emptyTrash}>
+          {emptying ? "Emptying…" : "Empty trash"}
+        </button>
+      ) : undefined}
+    >
+      <Notice error={error} success={success} />
+      {loading ? <p>Loading trash…</p> : photos.length ? (
+        <div className="admin-table">
+          <div className="admin-table-scroll">
+            <table>
+              <thead><tr><th>Image</th><th>Title</th><th>Trashed</th><th>Actions</th></tr></thead>
+              <tbody>{photos.map((photo) => (
+                <tr key={photo.id}>
+                  <td><img src={photo.thumbnailUrl} alt="" /></td>
+                  <td>{photo.title}</td>
+                  <td>{photo.deletedAt ? new Date(photo.deletedAt).toLocaleString() : "—"}</td>
+                  <td className="admin-actions">
+                    <button type="button" disabled={emptying || busyId === photo.id} onClick={() => restorePhoto(photo)}>Restore</button>
+                    <button type="button" className="danger-action" disabled={emptying || busyId === photo.id} onClick={() => deletePermanently(photo)}>Delete permanently</button>
+                  </td>
+                </tr>
+              ))}</tbody>
+            </table>
+          </div>
+        </div>
+      ) : (
+        <div className="admin-table"><p className="admin-empty">Trash is empty.</p></div>
+      )}
+      <p className="admin-help">Trashed photographs are removed from the website. Restoring returns them as drafts; deleting permanently removes them and their image files from the server.</p>
+    </AdminPage>
+  );
+}
+
 function CategoriesPage() {
   const [categories, setCategories] = useState<Category[]>([]);
   const [editing, setEditing] = useState<Category | null>(null);
@@ -576,7 +629,9 @@ function CategoriesPage() {
   }
 
   useEffect(() => {
-    load().catch((loadError) => setError(messageFrom(loadError)));
+    api<{ items: Category[] }>("/api/categories")
+      .then((response) => setCategories(response.items))
+      .catch((loadError) => setError(messageFrom(loadError)));
   }, []);
 
   async function save(event: FormEvent<HTMLFormElement>) {
@@ -654,8 +709,10 @@ function CollectionsPage() {
   }
 
   useEffect(() => {
-    loadCollections().catch((loadError) => setError(messageFrom(loadError)));
-    api<{ items: Photo[] }>("/api/photos?pageSize=100&scope=admin").then(({ items }) => setPhotos(items)).catch((loadError) => setError(messageFrom(loadError)));
+    api<{ items: Collection[] }>("/api/collections")
+      .then((response) => setCollections(response.items))
+      .catch((loadError) => setError(messageFrom(loadError)));
+    api<{ items: Photo[] }>("/api/admin/photos?pageSize=100").then(({ items }) => setPhotos(items)).catch((loadError) => setError(messageFrom(loadError)));
   }, []);
 
   function editCollection(collection: Collection) {
@@ -768,7 +825,9 @@ function MessagesPage() {
   }
 
   useEffect(() => {
-    load().catch((loadError) => setError(messageFrom(loadError)));
+    api<{ items: Message[] }>("/api/admin/messages")
+      .then((response) => setMessages(response.items))
+      .catch((loadError) => setError(messageFrom(loadError)));
   }, []);
 
   async function markRead(message: Message) {
@@ -925,8 +984,11 @@ function SiteSettingsPage() {
   }
 
   useEffect(() => {
-    Promise.all([getSettings(), loadSocials()])
-      .then(([loadedSettings]) => setSettings(loadedSettings))
+    Promise.all([getSettings(), api<{ socials: SocialLink[] }>("/api/settings")])
+      .then(([loadedSettings, response]) => {
+        setSettings(loadedSettings);
+        setSocials(response.socials);
+      })
       .catch((loadError) => setError(messageFrom(loadError)))
       .finally(() => setLoading(false));
   }, []);

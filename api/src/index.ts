@@ -95,6 +95,24 @@ function asyncRoute(handler: (req: AuthRequest, res: Response, next: NextFunctio
     Promise.resolve(handler(req, res, next)).catch(next);
 }
 
+async function removeUploadedFiles(urls: Array<string | null | undefined>) {
+  const resolvedUploadDir = path.resolve(uploadDir);
+  for (const url of urls) {
+    if (!url || !url.startsWith("/uploads/")) continue;
+    const filename = url.slice("/uploads/".length);
+    if (!filename || filename === "." || filename === ".." || /[/\\]/.test(filename)) continue;
+    const filePath = path.resolve(resolvedUploadDir, filename);
+    if (!filePath.startsWith(resolvedUploadDir + path.sep)) continue;
+    try {
+      await fs.promises.unlink(filePath);
+    } catch (error: unknown) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        console.error(`Failed to delete uploaded file ${filePath}:`, error);
+      }
+    }
+  }
+}
+
 const photoSchema = z.object({
   title: z.string().trim().min(1).max(160),
   description: z.string().max(5000).optional().nullable(),
@@ -202,7 +220,10 @@ app.delete("/api/social-links/:id", auth, asyncRoute(async (req, res) => {
 }));
 
 app.get("/api/categories", asyncRoute(async (_req, res) => {
-  const categories = await prisma.category.findMany({ orderBy: { name: "asc" }, include: { _count: { select: { photographs: true } } } });
+  const categories = await prisma.category.findMany({
+    orderBy: { name: "asc" },
+    include: { _count: { select: { photographs: { where: { deletedAt: null, status: { not: "TRASHED" } } } } } },
+  });
   res.json({ items: categories });
 }));
 
@@ -229,7 +250,13 @@ app.get("/api/collections", optionalAuth, asyncRoute(async (req, res) => {
   const items = await prisma.collection.findMany({
     where: admin ? undefined : { published: true },
     orderBy: { createdAt: "desc" },
-    include: { photographs: { include: { photograph: true }, orderBy: { position: "asc" } } },
+    include: {
+      photographs: {
+        where: { photograph: { deletedAt: null, status: admin ? { not: "TRASHED" } : "PUBLISHED" } },
+        include: { photograph: true },
+        orderBy: { position: "asc" },
+      },
+    },
   });
   res.json({ items });
 }));
@@ -275,23 +302,52 @@ app.delete("/api/collections/:id", auth, asyncRoute(async (req, res) => {
   res.status(204).send();
 }));
 
-app.get("/api/photos", optionalAuth, asyncRoute(async (req, res) => {
-  const adminScope = Boolean((req as AuthRequest).user) && req.query.scope === "admin";
+app.get("/api/photos", asyncRoute(async (req, res) => {
   const page = Math.max(1, Number(req.query.page || 1));
   const pageSize = Math.min(100, Math.max(1, Number(req.query.pageSize || 24)));
   const search = typeof req.query.search === "string" ? req.query.search : undefined;
-  const status = typeof req.query.status === "string" ? req.query.status : undefined;
   const category = typeof req.query.category === "string" ? req.query.category : undefined;
   const where: any = {
-    ...(adminScope
-      ? status === "TRASHED" ? { status: "TRASHED" } : { deletedAt: null }
-      : { status: "PUBLISHED", deletedAt: null }),
+    status: "PUBLISHED",
+    deletedAt: null,
     ...(search ? { OR: [{ title: { contains: search } }, { description: { contains: search } }] } : {}),
-    ...(adminScope && status && status !== "TRASHED" ? { status } : {}),
     ...(category ? { category: { slug: category } } : {}),
   };
   const [items, total] = await Promise.all([
     prisma.photograph.findMany({ where, include: { category: true }, orderBy: req.query.sort === "oldest" ? { captureDate: "asc" } : req.query.sort === "featured" ? [{ featured: "desc" }, { createdAt: "desc" }] : { createdAt: "desc" }, skip: (page - 1) * pageSize, take: pageSize }),
+    prisma.photograph.count({ where }),
+  ]);
+  res.json({ items, pagination: { page, pageSize, total, pages: Math.ceil(total / pageSize) } });
+}));
+
+app.get("/api/admin/photos", auth, asyncRoute(async (req, res) => {
+  const page = Math.max(1, Number(req.query.page || 1));
+  const pageSize = Math.min(100, Math.max(1, Number(req.query.pageSize || 100)));
+  const search = typeof req.query.search === "string" ? req.query.search : undefined;
+  const status = typeof req.query.status === "string" ? req.query.status : undefined;
+  const category = typeof req.query.category === "string" ? req.query.category : undefined;
+  const conditions: any[] = [];
+  if (status === "TRASHED") {
+    conditions.push({ OR: [{ status: "TRASHED" }, { deletedAt: { not: null } }] });
+  } else {
+    conditions.push({ deletedAt: null });
+    conditions.push({ status: status && ["DRAFT", "PUBLISHED"].includes(status) ? status : { not: "TRASHED" } });
+  }
+  if (search) {
+    conditions.push({ OR: [{ title: { contains: search } }, { description: { contains: search } }] });
+  }
+  if (category) {
+    conditions.push({ category: { slug: category } });
+  }
+  const where = { AND: conditions };
+  const [items, total] = await Promise.all([
+    prisma.photograph.findMany({
+      where,
+      include: { category: true },
+      orderBy: status === "TRASHED" ? [{ deletedAt: "desc" }, { createdAt: "desc" }] : { createdAt: "desc" },
+      skip: (page - 1) * pageSize,
+      take: pageSize,
+    }),
     prisma.photograph.count({ where }),
   ]);
   res.json({ items, pagination: { page, pageSize, total, pages: Math.ceil(total / pageSize) } });
@@ -349,20 +405,36 @@ app.post("/api/photos", auth, storage.array("images", 20), asyncRoute(async (req
 
 app.put("/api/photos/:id", auth, asyncRoute(async (req, res) => {
   const body = photoSchema.parse(req.body);
-  const data = { ...body, captureDate: body.captureDate ? new Date(body.captureDate) : body.captureDate === null ? null : undefined };
+  const data = {
+    ...body,
+    captureDate: body.captureDate ? new Date(body.captureDate) : body.captureDate === null ? null : undefined,
+    ...(body.status === "TRASHED" ? { deletedAt: new Date() } : body.status ? { deletedAt: null } : {}),
+  };
   const item = await prisma.photograph.update({ where: { id: routeId(req) }, data: data as any });
   res.json({ item });
 }));
 
 app.patch("/api/photos/:id/publish", auth, asyncRoute(async (req, res) => {
+  const id = routeId(req);
   const body = z.object({ published: z.boolean() }).parse(req.body);
-  const item = await prisma.photograph.update({ where: { id: routeId(req) }, data: { status: body.published ? "PUBLISHED" : "DRAFT" } });
+  const existing = await prisma.photograph.findUnique({ where: { id } });
+  if (!existing) return res.status(404).json({ error: "Photograph not found" });
+  if (existing.status === "TRASHED" || existing.deletedAt) {
+    return res.status(400).json({ error: "Restore photograph from trash before publishing." });
+  }
+  const item = await prisma.photograph.update({ where: { id }, data: { status: body.published ? "PUBLISHED" : "DRAFT" } });
   res.json({ item });
 }));
 
 app.patch("/api/photos/:id/feature", auth, asyncRoute(async (req, res) => {
+  const id = routeId(req);
   const body = z.object({ featured: z.boolean() }).parse(req.body);
-  const item = await prisma.photograph.update({ where: { id: routeId(req) }, data: { featured: body.featured } });
+  const existing = await prisma.photograph.findUnique({ where: { id } });
+  if (!existing) return res.status(404).json({ error: "Photograph not found" });
+  if (existing.status === "TRASHED" || existing.deletedAt) {
+    return res.status(400).json({ error: "Restore photograph from trash before featuring." });
+  }
+  const item = await prisma.photograph.update({ where: { id }, data: { featured: body.featured } });
   res.json({ item });
 }));
 
@@ -371,38 +443,67 @@ app.delete("/api/photos/:id", auth, asyncRoute(async (req, res) => {
   res.status(204).send();
 }));
 
-app.delete("/api/photos/:id/permanent", auth, asyncRoute(async (req, res) => {
-  const id = routeId(req);
-  const photo = await prisma.photograph.findUnique({ where: { id } });
-  if (!photo) return res.status(404).json({ error: "Photograph not found." });
-  if (photo.status !== "TRASHED") return res.status(409).json({ error: "Only trashed photographs can be permanently deleted." });
+app.get("/api/admin/trash", auth, asyncRoute(async (_req, res) => {
+  const items = await prisma.photograph.findMany({
+    where: { OR: [{ status: "TRASHED" }, { deletedAt: { not: null } }] },
+    include: { category: true },
+    orderBy: [{ deletedAt: "desc" }, { createdAt: "desc" }],
+  });
+  res.json({ items });
+}));
 
-  const filePaths = new Set<string>();
-  for (const url of [photo.originalUrl, photo.displayUrl, photo.thumbnailUrl]) {
-    const filename = url.startsWith("/uploads/") ? url.slice("/uploads/".length) : "";
-    if (filename && path.posix.basename(filename) === filename) filePaths.add(path.join(uploadDir, filename));
+app.patch("/api/admin/trash/:id/restore", auth, asyncRoute(async (req, res) => {
+  const id = routeId(req);
+  const existing = await prisma.photograph.findUnique({ where: { id } });
+  if (!existing) return res.status(404).json({ error: "Photograph not found" });
+  const item = await prisma.photograph.update({
+    where: { id },
+    data: { status: "DRAFT", deletedAt: null },
+  });
+  res.json({ item });
+}));
+
+app.delete("/api/admin/trash/:id", auth, asyncRoute(async (req, res) => {
+  const id = routeId(req);
+  const existing = await prisma.photograph.findUnique({ where: { id } });
+  if (!existing) return res.status(404).json({ error: "Photograph not found" });
+  if (existing.status !== "TRASHED" && !existing.deletedAt) {
+    return res.status(400).json({ error: "Move photograph to trash before deleting permanently." });
   }
-  for (const filePath of filePaths) {
-    try {
-      await fs.promises.unlink(filePath);
-    } catch (error) {
-      if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") continue;
-      throw error;
-    }
-  }
-  await prisma.photograph.delete({ where: { id } });
+  await prisma.$transaction([
+    prisma.siteSettings.updateMany({ where: { heroPhotographId: id }, data: { heroPhotographId: null } }),
+    prisma.photograph.delete({ where: { id } }),
+  ]);
+  await removeUploadedFiles([existing.originalUrl, existing.displayUrl, existing.thumbnailUrl]);
   res.status(204).send();
 }));
+
+app.delete("/api/admin/trash", auth, asyncRoute(async (_req, res) => {
+  const trashed = await prisma.photograph.findMany({
+    where: { OR: [{ status: "TRASHED" }, { deletedAt: { not: null } }] },
+    select: { id: true, originalUrl: true, displayUrl: true, thumbnailUrl: true },
+  });
+  if (!trashed.length) return res.json({ deleted: 0 });
+  const ids = trashed.map((item) => item.id);
+  await prisma.$transaction([
+    prisma.siteSettings.updateMany({ where: { heroPhotographId: { in: ids } }, data: { heroPhotographId: null } }),
+    prisma.photograph.deleteMany({ where: { id: { in: ids } } }),
+  ]);
+  await removeUploadedFiles(trashed.flatMap((item) => [item.originalUrl, item.displayUrl, item.thumbnailUrl]));
+  res.json({ deleted: trashed.length });
+}));
+
 app.get("/api/admin/dashboard", auth, asyncRoute(async (_req, res) => {
-  const [photographs, published, drafts, categories, collections, recent] = await Promise.all([
-    prisma.photograph.count({ where: { deletedAt: null } }),
+  const [photographs, published, drafts, trashed, categories, collections, recent] = await Promise.all([
+    prisma.photograph.count({ where: { deletedAt: null, status: { not: "TRASHED" } } }),
     prisma.photograph.count({ where: { status: "PUBLISHED", deletedAt: null } }),
     prisma.photograph.count({ where: { status: "DRAFT", deletedAt: null } }),
+    prisma.photograph.count({ where: { OR: [{ status: "TRASHED" }, { deletedAt: { not: null } }] } }),
     prisma.category.count(),
     prisma.collection.count(),
-    prisma.photograph.findMany({ where: { deletedAt: null }, take: 6, orderBy: { createdAt: "desc" }, include: { category: true } }),
+    prisma.photograph.findMany({ where: { deletedAt: null, status: { not: "TRASHED" } }, take: 6, orderBy: { createdAt: "desc" }, include: { category: true } }),
   ]);
-  res.json({ metrics: { photographs, published, drafts, categories, collections }, recent });
+  res.json({ metrics: { photographs, published, drafts, trashed, categories, collections }, recent });
 }));
 
 app.get("/api/admin/activity", auth, asyncRoute(async (_req, res) => {
@@ -428,7 +529,7 @@ app.delete("/api/admin/messages/:id", auth, asyncRoute(async (req, res) => {
 
 app.get("/api/admin/media", auth, asyncRoute(async (_req, res) => {
   const items = await prisma.photograph.findMany({
-    where: { deletedAt: null },
+    where: { deletedAt: null, status: { not: "TRASHED" } },
     select: {
       id: true,
       title: true,
