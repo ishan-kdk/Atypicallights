@@ -76,28 +76,7 @@ type SiteSettingsData = {
 
 type SocialLink = { id: string; platform: string; url: string };
 
-const faqs = [
-  {
-    q: "Are these photographs captured in the wild without staging?",
-    a: "Yes. Every image in the archive is observed in natural conditions—shaped by weather, patience, and available light rather than staged setups.",
-  },
-  {
-    q: "Can I order archival prints or license an image?",
-    a: "Museum-grade fine art prints and editorial or commercial licensing are available for most photographs. Reach out via the Contact page with the photograph title.",
-  },
-  {
-    q: "Why are exact GPS coordinates not always shared?",
-    a: "Sensitive habitats, nesting sites, and fragile ecosystems are protected by sharing only general regions unless a location can safely handle foot traffic.",
-  },
-  {
-    q: "Do you take on field commissions or conservation collaborations?",
-    a: "Yes. Visual storytelling projects for conservation organizations, botanical journals, and place-based publications are welcome year-round.",
-  },
-  {
-    q: "How often are new photographs and collections published?",
-    a: "New observations are added after each field season once images are reviewed, cataloged, and sequenced into curated stories.",
-  },
-];
+type FaqContent = { heading: string; enabled: boolean; items: Array<{ q: string; a: string; enabled: boolean }> };
 
 function HeaderNav({
   siteName,
@@ -276,9 +255,11 @@ function Home() {
   const [slideDirection, setSlideDirection] = useState<"next" | "previous">("next");
   const [isPlaying, setIsPlaying] = useState(() => !window.matchMedia("(prefers-reduced-motion: reduce)").matches);
   const [activeCategoryIdx, setActiveCategoryIdx] = useState(0);
+  const [faqContent, setFaqContent] = useState<FaqContent | null>(null);
   const [openFaq, setOpenFaq] = useState<number | null>(0);
 
   useEffect(() => {
+    api<FaqContent>("/api/faqs").then(setFaqContent).catch(console.error);
     api<{ items: Photo[]; pagination?: { total: number } }>("/api/photos?pageSize=12&sort=featured")
       .then((data) => {
         setPhotos(data.items || []);
@@ -703,16 +684,14 @@ function Home() {
       </section>
 
       {/* 6. FAQ Accordion (Reference 1) */}
-      <section className="faq-section">
+      {faqContent?.enabled && faqContent.items.length > 0 && <section className="faq-section">
         <div className="faq-side">
           <p className="eyebrow-dot">FAQ</p>
         </div>
         <div className="faq-main">
           <div className="faq-head">
             <h2>
-              Frequently
-              <br />
-              asked <em>questions</em>
+              {faqContent.heading === "Frequently asked questions" ? <>Frequently<br />asked <em>questions</em></> : faqContent.heading}
             </h2>
             <Link className="pill-cta is-outline" to="/contact">
               <span>Let’s chat</span>
@@ -721,10 +700,10 @@ function Home() {
           </div>
 
           <div className="faq-list">
-            {faqs.map((item, index) => {
+            {faqContent.items.map((item, index) => {
               const isOpen = openFaq === index;
               return (
-                <div key={item.q} className={isOpen ? "faq-item is-open" : "faq-item"}>
+                <div key={index} className={isOpen ? "faq-item is-open" : "faq-item"}>
                   <button
                     type="button"
                     className="faq-trigger"
@@ -740,7 +719,7 @@ function Home() {
             })}
           </div>
         </div>
-      </section>
+      </section>}
     </Shell>
   );
 }

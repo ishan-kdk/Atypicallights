@@ -342,6 +342,55 @@ app.post("/api/auth/reset-password", asyncRoute(async (req, res) => {
   res.status(501).json({ error: "Password reset requires an email provider and is not configured." });
 }));
 
+const defaultFaqs = [
+  {
+    enabled: true,
+    q: "Are these photographs captured in the wild without staging?",
+    a: "Yes. Every image in the archive is observed in natural conditions—shaped by weather, patience, and available light rather than staged setups.",
+  },
+  {
+    enabled: true,
+    q: "Can I order archival prints or license an image?",
+    a: "Museum-grade fine art prints and editorial or commercial licensing are available for most photographs. Reach out via the Contact page with the photograph title.",
+  },
+  {
+    enabled: true,
+    q: "Why are exact GPS coordinates not always shared?",
+    a: "Sensitive habitats, nesting sites, and fragile ecosystems are protected by sharing only general regions unless a location can safely handle foot traffic.",
+  },
+  {
+    enabled: true,
+    q: "Do you take on field commissions or conservation collaborations?",
+    a: "Yes. Visual storytelling projects for conservation organizations, botanical journals, and place-based publications are welcome year-round.",
+  },
+  {
+    enabled: true,
+    q: "How often are new photographs and collections published?",
+    a: "New observations are added after each field season once images are reviewed, cataloged, and sequenced into curated stories.",
+  },
+];
+const faqSchema = z.object({
+  heading: z.string().trim().min(1).max(160),
+  enabled: z.boolean(),
+  items: z.array(z.object({ q: z.string().trim().min(1).max(300), a: z.string().trim().min(1).max(5000), enabled: z.boolean() })).max(100),
+});
+async function getFaqContent() {
+  const saved = await prisma.faqContent.findUnique({ where: { id: "main" } });
+  return faqSchema.parse(saved || { heading: "Frequently asked questions", enabled: true, items: defaultFaqs });
+}
+app.get("/api/faqs", asyncRoute(async (_req, res) => {
+  const content = await getFaqContent();
+  res.json({ ...content, items: content.enabled ? content.items.filter(item => item.enabled) : [] });
+}));
+app.get("/api/admin/faqs", auth, asyncRoute(async (_req, res) => {
+  res.json(await getFaqContent());
+}));
+app.put("/api/admin/faqs", auth, asyncRoute(async (req, res) => {
+  const body = faqSchema.parse(req.body);
+  await prisma.faqContent.upsert({ where: { id: "main" }, create: { id: "main", ...body }, update: body });
+  res.json(body);
+}));
+
 app.get("/api/settings", asyncRoute(async (_req, res) => {
   const settings = await prisma.siteSettings.findUnique({ where: { id: "main" } });
   const socials = await prisma.socialLink.findMany({ orderBy: { position: "asc" } });

@@ -1,4 +1,3 @@
-
 generator client {
   provider = "prisma-client-js"
 }
@@ -173,4 +172,11 @@ model MediaAsset {
   width        Int?
   height       Int?
   createdAt    DateTime @default(now())
+}
+
+model FaqContent {
+  id      String  @id @default("main") @map("_id")
+  heading String
+  enabled Boolean
+  items   Json
 }

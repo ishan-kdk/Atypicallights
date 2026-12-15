@@ -938,8 +938,62 @@ function WebsiteContentPage() {
         <label>Tagline<input name="tagline" defaultValue={settings.tagline ?? ""} maxLength={200} /></label>
         <label>About page content<textarea name="aboutText" defaultValue={settings.aboutText ?? ""} rows={10} /></label>
       </SettingsEditor>}
+      <FaqEditor />
     </AdminPage>
   );
+}
+
+type FaqContent = { heading: string; enabled: boolean; items: Array<{ q: string; a: string; enabled: boolean }> };
+function FaqEditor() {
+  const [content, setContent] = useState<FaqContent | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [success, setSuccess] = useState("");
+  useEffect(() => { api<FaqContent>("/api/admin/faqs").then(setContent).catch(e => setError(messageFrom(e))); }, []);
+  function changeItem(index: number, patch: Partial<FaqContent["items"][number]>) {
+    setContent(c => c && ({ ...c, items: c.items.map((item, i) => i === index ? { ...item, ...patch } : item) }));
+  }
+  function move(index: number, offset: number) {
+    setContent(c => {
+      if (!c || index + offset < 0 || index + offset >= c.items.length) return c;
+      const items = [...c.items];
+      [items[index], items[index + offset]] = [items[index + offset], items[index]];
+      return { ...c, items };
+    });
+  }
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!content || saving) return;
+    setSaving(true); setError(""); setSuccess("");
+    try {
+      setContent(await api<FaqContent>("/api/admin/faqs", { method: "PUT", body: JSON.stringify(content) }));
+      setSuccess("FAQs saved.");
+    } catch (e) { setError(messageFrom(e)); } finally { setSaving(false); }
+  }
+  return <section className="admin-editor">
+    <h2>Frequently asked questions</h2>
+    <Notice error={error} success={success} />
+    {!content ? <p>{error ? "Unable to load FAQs." : "Loading FAQs…"}</p> :
+      <form className="admin-form" onSubmit={save}>
+        <fieldset disabled={saving} style={{ border: 0, padding: 0, minWidth: 0 }}>
+          <label>Section heading<input required maxLength={160} value={content.heading} onChange={e => setContent({ ...content, heading: e.target.value })} /></label>
+          <label className="admin-checkbox"><input type="checkbox" checked={content.enabled} onChange={e => setContent({ ...content, enabled: e.target.checked })} /> Show FAQ section</label>
+          {content.items.map((item, index) => <section className="admin-editor" key={index}>
+            <h3>Question {index + 1}</h3>
+            <label>Question<input required maxLength={300} value={item.q} onChange={e => changeItem(index, { q: e.target.value })} /></label>
+            <label>Answer<textarea required maxLength={5000} rows={4} value={item.a} onChange={e => changeItem(index, { a: e.target.value })} /></label>
+            <label className="admin-checkbox"><input type="checkbox" checked={item.enabled} onChange={e => changeItem(index, { enabled: e.target.checked })} /> Published</label>
+            <div className="admin-actions">
+              <button type="button" disabled={index === 0} onClick={() => move(index, -1)}>Move up</button>
+              <button type="button" disabled={index === content.items.length - 1} onClick={() => move(index, 1)}>Move down</button>
+              <button type="button" onClick={() => { if (window.confirm("Remove this FAQ?")) setContent({ ...content, items: content.items.filter((_, i) => i !== index) }); }}>Delete</button>
+            </div>
+          </section>)}
+          <button type="button" className="table-action" disabled={content.items.length >= 100} onClick={() => setContent({ ...content, items: [...content.items, { q: "", a: "", enabled: true }] })}>+ Add FAQ</button>
+        </fieldset>
+        <button className="button" disabled={saving}>{saving ? "Saving…" : "Save FAQs"}</button>
+      </form>}
+  </section>;
 }
 
 function SeoPage() {
