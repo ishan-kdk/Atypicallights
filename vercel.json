@@ -6,8 +6,9 @@
       "root": "api",
       "framework": "express",
       "entrypoint": "src/index.ts",
-      "installCommand": "npm ci",
-      "buildCommand": "npm run build"
+      "installCommand": "npm ci --include=dev",
+      "buildCommand": "npm run db:generate",
+      "outputDirectory": "."
     },
     "web": {
       "root": "web",

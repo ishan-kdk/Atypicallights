@@ -10,7 +10,7 @@ import jwt from "jsonwebtoken";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { PrismaClient } from "@prisma/client";
+import { PrismaClient, type Prisma } from "@prisma/client";
 import { z } from "zod";
 
 // Vercel injects environment variables at runtime. Local Node.js 22+ can
@@ -63,6 +63,20 @@ if (!isVercel) {
 app.use(rateLimit({ windowMs: 15 * 60 * 1000, max: 300 }));
 
 const prisma = new PrismaClient();
+
+// All Photograph documents must have an explicit deletedAt field.
+// Uploads and restores set it to null; trashing sets it to a Date.
+// For existing MongoDB data, normalize missing deletedAt fields once
+// before using these filters (see the accompanying setup instructions).
+const notDeleted: Prisma.PhotographWhereInput = {
+  deletedAt: null,
+};
+const inTrash: Prisma.PhotographWhereInput = {
+  OR: [
+    { status: "TRASHED" },
+    { deletedAt: { not: null } },
+  ],
+};
 app.set("trust proxy", process.env.TRUST_PROXY === "1" ? 1 : false);
 const httpsUrl = z.string().url().refine((value) => new URL(value).protocol === "https:", {
   message: "URL must use HTTPS.",
@@ -165,7 +179,8 @@ app.get("/api/ping", (_req, res) => {
 });
 
 app.get("/api/health", asyncRoute(async (_req, res) => {
-  await prisma.$queryRaw`SELECT 1`;
+  // Use a normal Prisma query so the health check works with either connector.
+  await prisma.user.findFirst({ select: { id: true } });
   res.json({ status: "ok" });
 }));
 
@@ -249,7 +264,7 @@ app.delete("/api/social-links/:id", auth, asyncRoute(async (req, res) => {
 app.get("/api/categories", asyncRoute(async (_req, res) => {
   const categories = await prisma.category.findMany({
     orderBy: { name: "asc" },
-    include: { _count: { select: { photographs: { where: { deletedAt: null, status: { not: "TRASHED" } } } } } },
+    include: { _count: { select: { photographs: { where: { ...notDeleted, status: { not: "TRASHED" } } } } } },
   });
   res.json({ items: categories });
 }));
@@ -279,7 +294,7 @@ app.get("/api/collections", optionalAuth, asyncRoute(async (req, res) => {
     orderBy: { createdAt: "desc" },
     include: {
       photographs: {
-        where: { photograph: { deletedAt: null, status: admin ? { not: "TRASHED" } : "PUBLISHED" } },
+        where: { photograph: { ...notDeleted, status: admin ? { not: "TRASHED" } : "PUBLISHED" } },
         include: { photograph: true },
         orderBy: { position: "asc" },
       },
@@ -334,9 +349,9 @@ app.get("/api/photos", asyncRoute(async (req, res) => {
   const pageSize = Math.min(100, Math.max(1, Number(req.query.pageSize || 24)));
   const search = typeof req.query.search === "string" ? req.query.search : undefined;
   const category = typeof req.query.category === "string" ? req.query.category : undefined;
-  const where: any = {
+  const where: Prisma.PhotographWhereInput = {
     status: "PUBLISHED",
-    deletedAt: null,
+    AND: [notDeleted],
     ...(search ? { OR: [{ title: { contains: search } }, { description: { contains: search } }] } : {}),
     ...(category ? { category: { slug: category } } : {}),
   };
@@ -353,11 +368,11 @@ app.get("/api/admin/photos", auth, asyncRoute(async (req, res) => {
   const search = typeof req.query.search === "string" ? req.query.search : undefined;
   const status = typeof req.query.status === "string" ? req.query.status : undefined;
   const category = typeof req.query.category === "string" ? req.query.category : undefined;
-  const conditions: any[] = [];
+  const conditions: Prisma.PhotographWhereInput[] = [];
   if (status === "TRASHED") {
-    conditions.push({ OR: [{ status: "TRASHED" }, { deletedAt: { not: null } }] });
+    conditions.push(inTrash);
   } else {
-    conditions.push({ deletedAt: null });
+    conditions.push(notDeleted);
     conditions.push({ status: status && ["DRAFT", "PUBLISHED"].includes(status) ? status : { not: "TRASHED" } });
   }
   if (search) {
@@ -382,7 +397,7 @@ app.get("/api/admin/photos", auth, asyncRoute(async (req, res) => {
 
 app.get("/api/photos/:id", asyncRoute(async (req, res) => {
   const id = routeId(req);
-  const photo = await prisma.photograph.findFirst({ where: { OR: [{ id }, { slug: id }], status: "PUBLISHED", deletedAt: null }, include: { category: true, tags: { include: { tag: true } } } });
+  const photo = await prisma.photograph.findFirst({ where: { OR: [{ id }, { slug: id }], status: "PUBLISHED", AND: [notDeleted] }, include: { category: true, tags: { include: { tag: true } } } });
   if (!photo) return res.status(404).json({ error: "Photograph not found" });
   res.json({ item: photo });
 }));
@@ -420,7 +435,7 @@ app.post("/api/photos", auth, requirePersistentUploadStorage, storage.array("ima
     const title = path.parse(file.originalname).name.replace(/[-_]+/g, " ").trim() || "Untitled photograph";
     const item = await prisma.photograph.create({
       data: {
-        title, slug: `${slugify(title)}-${id.slice(0, 6)}`, fileHash: hash,
+        title, slug: `${slugify(title)}-${id.slice(0, 6)}`, fileHash: hash, deletedAt: null,
         originalUrl: `/uploads/${originalName}`, displayUrl: `/uploads/${displayName}`, thumbnailUrl: `/uploads/${thumbName}`,
         originalName: file.originalname, mimeType: file.mimetype, width: metadata.width, height: metadata.height, sizeBytes: file.size,
       },
@@ -472,7 +487,7 @@ app.delete("/api/photos/:id", auth, asyncRoute(async (req, res) => {
 
 app.get("/api/admin/trash", auth, asyncRoute(async (_req, res) => {
   const items = await prisma.photograph.findMany({
-    where: { OR: [{ status: "TRASHED" }, { deletedAt: { not: null } }] },
+    where: inTrash,
     include: { category: true },
     orderBy: [{ deletedAt: "desc" }, { createdAt: "desc" }],
   });
@@ -507,7 +522,7 @@ app.delete("/api/admin/trash/:id", auth, requirePersistentUploadStorage, asyncRo
 
 app.delete("/api/admin/trash", auth, requirePersistentUploadStorage, asyncRoute(async (_req, res) => {
   const trashed = await prisma.photograph.findMany({
-    where: { OR: [{ status: "TRASHED" }, { deletedAt: { not: null } }] },
+    where: inTrash,
     select: { id: true, originalUrl: true, displayUrl: true, thumbnailUrl: true },
   });
   if (!trashed.length) return res.json({ deleted: 0 });
@@ -522,13 +537,13 @@ app.delete("/api/admin/trash", auth, requirePersistentUploadStorage, asyncRoute(
 
 app.get("/api/admin/dashboard", auth, asyncRoute(async (_req, res) => {
   const [photographs, published, drafts, trashed, categories, collections, recent] = await Promise.all([
-    prisma.photograph.count({ where: { deletedAt: null, status: { not: "TRASHED" } } }),
-    prisma.photograph.count({ where: { status: "PUBLISHED", deletedAt: null } }),
-    prisma.photograph.count({ where: { status: "DRAFT", deletedAt: null } }),
-    prisma.photograph.count({ where: { OR: [{ status: "TRASHED" }, { deletedAt: { not: null } }] } }),
+    prisma.photograph.count({ where: { ...notDeleted, status: { not: "TRASHED" } } }),
+    prisma.photograph.count({ where: { status: "PUBLISHED", ...notDeleted } }),
+    prisma.photograph.count({ where: { status: "DRAFT", ...notDeleted } }),
+    prisma.photograph.count({ where: inTrash }),
     prisma.category.count(),
     prisma.collection.count(),
-    prisma.photograph.findMany({ where: { deletedAt: null, status: { not: "TRASHED" } }, take: 6, orderBy: { createdAt: "desc" }, include: { category: true } }),
+    prisma.photograph.findMany({ where: { ...notDeleted, status: { not: "TRASHED" } }, take: 6, orderBy: { createdAt: "desc" }, include: { category: true } }),
   ]);
   res.json({ metrics: { photographs, published, drafts, trashed, categories, collections }, recent });
 }));
@@ -556,7 +571,7 @@ app.delete("/api/admin/messages/:id", auth, asyncRoute(async (req, res) => {
 
 app.get("/api/admin/media", auth, asyncRoute(async (_req, res) => {
   const items = await prisma.photograph.findMany({
-    where: { deletedAt: null, status: { not: "TRASHED" } },
+    where: { ...notDeleted, status: { not: "TRASHED" } },
     select: {
       id: true,
       title: true,
