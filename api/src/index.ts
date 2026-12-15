@@ -1,4 +1,3 @@
-import "dotenv/config";
 import express, { NextFunction, Request, Response } from "express";
 import cors from "cors";
 import helmet from "helmet";
@@ -14,9 +13,17 @@ import path from "node:path";
 import { PrismaClient } from "@prisma/client";
 import { z } from "zod";
 
+// Vercel injects environment variables at runtime. Local Node.js 22+ can
+// load .env directly without requiring the dotenv/config package.
+const isVercel = process.env.VERCEL === "1" || Boolean(process.env.VERCEL_ENV || process.env.VERCEL_URL);
+if (!isVercel && fs.existsSync(path.resolve(".env"))) {
+  process.loadEnvFile(path.resolve(".env"));
+}
+
 const app = express();
 const port = Number(process.env.PORT || 4000);
-const isProduction = process.env.NODE_ENV === "production";
+const isProduction = isVercel || process.env.NODE_ENV === "production";
+const serveLocalWeb = isProduction && !isVercel;
 const allowedOrigins = (process.env.WEB_ORIGIN || "http://localhost:5173")
   .split(",")
   .map((value) => value.trim())
@@ -31,11 +38,14 @@ if (!Number.isInteger(port) || port < 1 || port > 65535) {
 if (isProduction && (jwtSecret.length < 32 || /replace|change|development|secret/i.test(jwtSecret))) {
   throw new Error("Set JWT_SECRET to a unique random value of at least 32 characters in production.");
 }
-if (isProduction && !fs.existsSync(path.join(webDistDir, "index.html"))) {
+if (serveLocalWeb && !fs.existsSync(path.join(webDistDir, "index.html"))) {
   throw new Error(`Production web build not found at ${webDistDir}. Build the web app before starting the API.`);
 }
 
-fs.mkdirSync(uploadDir, { recursive: true });
+// Vercel Functions cannot persist files in the deployment directory.
+if (!isVercel) {
+  fs.mkdirSync(uploadDir, { recursive: true });
+}
 
 app.use(helmet({ crossOriginResourcePolicy: { policy: "cross-origin" } }));
 app.use(cors({
@@ -47,7 +57,9 @@ app.use(cors({
 }));
 app.use(express.json({ limit: "1mb" }));
 app.use(cookieParser());
-app.use("/uploads", express.static(uploadDir));
+if (!isVercel) {
+  app.use("/uploads", express.static(uploadDir));
+}
 app.use(rateLimit({ windowMs: 15 * 60 * 1000, max: 300 }));
 
 const prisma = new PrismaClient();
@@ -137,6 +149,21 @@ const storage = multer({
   },
 });
 
+// Keep all existing routes, but prevent file operations on Vercel until
+// persistent object storage has been configured.
+function requirePersistentUploadStorage(_req: Request, res: Response, next: NextFunction) {
+  if (isVercel) {
+    res.status(503).json({ error: "Persistent image storage must be configured for this deployment." });
+    return;
+  }
+  next();
+}
+
+// Test application startup independently of a database query.
+app.get("/api/ping", (_req, res) => {
+  res.json({ status: "ok" });
+});
+
 app.get("/api/health", asyncRoute(async (_req, res) => {
   await prisma.$queryRaw`SELECT 1`;
   res.json({ status: "ok" });
@@ -149,7 +176,7 @@ app.post("/api/auth/login", asyncRoute(async (req, res) => {
     return res.status(401).json({ error: "Invalid email or password" });
   }
   const token = jwt.sign({ id: user.id, email: user.email, role: user.role }, jwtSecret, { expiresIn: "8h" });
-  res.cookie("at_session", token, { httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "lax", maxAge: 8 * 60 * 60 * 1000 });
+  res.cookie("at_session", token, { httpOnly: true, secure: isProduction, sameSite: "lax", maxAge: 8 * 60 * 60 * 1000 });
   res.json({ user: { id: user.id, name: user.name, email: user.email, role: user.role } });
 }));
 
@@ -360,7 +387,7 @@ app.get("/api/photos/:id", asyncRoute(async (req, res) => {
   res.json({ item: photo });
 }));
 
-app.post("/api/admin/cover-image", auth, storage.single("image"), asyncRoute(async (req, res) => {
+app.post("/api/admin/cover-image", auth, requirePersistentUploadStorage, storage.single("image"), asyncRoute(async (req, res) => {
   const file = req.file;
   if (!file || file.size === 0) {
     return res.status(400).json({ error: "Choose a JPEG, PNG, WebP, or AVIF image." });
@@ -374,7 +401,7 @@ app.post("/api/admin/cover-image", auth, storage.single("image"), asyncRoute(asy
   res.status(201).json({ url: `/uploads/${filename}` });
 }));
 
-app.post("/api/photos", auth, storage.array("images", 20), asyncRoute(async (req, res) => {
+app.post("/api/photos", auth, requirePersistentUploadStorage, storage.array("images", 20), asyncRoute(async (req, res) => {
   const files = req.files as Express.Multer.File[];
   if (!files?.length) return res.status(400).json({ error: "At least one image is required" });
   const items = [];
@@ -463,7 +490,7 @@ app.patch("/api/admin/trash/:id/restore", auth, asyncRoute(async (req, res) => {
   res.json({ item });
 }));
 
-app.delete("/api/admin/trash/:id", auth, asyncRoute(async (req, res) => {
+app.delete("/api/admin/trash/:id", auth, requirePersistentUploadStorage, asyncRoute(async (req, res) => {
   const id = routeId(req);
   const existing = await prisma.photograph.findUnique({ where: { id } });
   if (!existing) return res.status(404).json({ error: "Photograph not found" });
@@ -478,7 +505,7 @@ app.delete("/api/admin/trash/:id", auth, asyncRoute(async (req, res) => {
   res.status(204).send();
 }));
 
-app.delete("/api/admin/trash", auth, asyncRoute(async (_req, res) => {
+app.delete("/api/admin/trash", auth, requirePersistentUploadStorage, asyncRoute(async (_req, res) => {
   const trashed = await prisma.photograph.findMany({
     where: { OR: [{ status: "TRASHED" }, { deletedAt: { not: null } }] },
     select: { id: true, originalUrl: true, displayUrl: true, thumbnailUrl: true },
@@ -553,7 +580,7 @@ app.post("/api/contact", asyncRoute(async (req, res) => {
   res.status(201).json({ ok: true, message: "Thank you. Your message has been received." });
 }));
 
-if (isProduction) {
+if (serveLocalWeb) {
   app.use(express.static(webDistDir, { index: false }));
   app.use((req, res, next) => {
     if (req.method !== "GET" || req.path.startsWith("/api/") || req.path.startsWith("/uploads/")) {
@@ -571,4 +598,9 @@ app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
   res.status(500).json({ error: "An unexpected server error occurred" });
 });
 
-app.listen(port, () => console.log(`ATYPICAL LIGHTS API listening on http://localhost:${port}`));
+// Vercel invokes the exported Express app; standalone Node starts a server.
+if (!isVercel) {
+  app.listen(port, () => console.log(`ATYPICAL LIGHTS API listening on http://localhost:${port}`));
+}
+
+export default app;
