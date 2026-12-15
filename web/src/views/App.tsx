@@ -7,7 +7,6 @@ import {
   ArrowUpRight,
   Binoculars,
   Camera,
-  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Compass,
@@ -26,7 +25,6 @@ import {
 } from "lucide-react";
 import { api } from "../utils/api";
 import Admin from "./Admin";
-import "./gallery-sort.css";
 
 type Category = {
   id: string;
@@ -816,18 +814,37 @@ function Gallery() {
             onChange={(event) => setSearch(event.target.value)}
             placeholder="Search photographs"
           />
-          <div className="gallery-sort">
-            <select
-              aria-label="Sort photographs"
-              value={sort}
-              onChange={(event) => setSort(event.target.value)}
-            >
-              <option value="newest">Newest</option>
-              <option value="oldest">Oldest</option>
-              <option value="featured">Featured</option>
-            </select>
-            <ChevronDown size={16} className="gallery-sort-icon" aria-hidden="true" />
-          </div>
+          <select
+            aria-label="Sort photographs"
+            value={sort}
+            onChange={(event) => setSort(event.target.value)}
+            style={{
+              appearance: "none",
+              WebkitAppearance: "none",
+              MozAppearance: "none",
+              boxSizing: "border-box",
+              width: "140px",
+              maxWidth: "100%",
+              height: "42px",
+              padding: "0 40px 0 18px",
+              border: "1px solid #deded8",
+              borderRadius: "999px",
+              backgroundColor: "#ffffff",
+              backgroundImage: "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%23242424' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E\")",
+              backgroundRepeat: "no-repeat",
+              backgroundPosition: "right 14px center",
+              backgroundSize: "16px 16px",
+              color: "#242424",
+              fontFamily: "inherit",
+              fontSize: "13px",
+              cursor: "pointer",
+              outlineOffset: "3px",
+            }}
+          >
+            <option value="newest">Newest</option>
+            <option value="oldest">Oldest</option>
+            <option value="featured">Featured</option>
+          </select>
         </div>
       </div>
 
