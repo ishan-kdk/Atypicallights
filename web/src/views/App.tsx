@@ -7,6 +7,7 @@ import {
   ArrowUpRight,
   Binoculars,
   Camera,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Compass,
@@ -25,6 +26,7 @@ import {
 } from "lucide-react";
 import { api } from "../utils/api";
 import Admin from "./Admin";
+import "./gallery-sort.css";
 
 type Category = {
   id: string;
@@ -814,11 +816,18 @@ function Gallery() {
             onChange={(event) => setSearch(event.target.value)}
             placeholder="Search photographs"
           />
-          <select aria-label="Sort photographs" value={sort} onChange={(event) => setSort(event.target.value)}>
-            <option value="newest">Newest</option>
-            <option value="oldest">Oldest</option>
-            <option value="featured">Featured</option>
-          </select>
+          <div className="gallery-sort">
+            <select
+              aria-label="Sort photographs"
+              value={sort}
+              onChange={(event) => setSort(event.target.value)}
+            >
+              <option value="newest">Newest</option>
+              <option value="oldest">Oldest</option>
+              <option value="featured">Featured</option>
+            </select>
+            <ChevronDown size={16} className="gallery-sort-icon" aria-hidden="true" />
+          </div>
         </div>
       </div>
 

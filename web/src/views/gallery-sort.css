@@ -1,0 +1,54 @@
+/* Gallery sort dropdown: retain native keyboard and mobile select behavior. */
+.gallery-tools .gallery-sort {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  width: 140px;
+  max-width: 100%;
+}
+
+.gallery-tools .gallery-sort select {
+  appearance: none;
+  -webkit-appearance: none;
+  -moz-appearance: none;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  height: 42px;
+  padding: 0 40px 0 18px;
+  border: 1px solid #deded8;
+  border-radius: 999px;
+  background: #fff;
+  color: #242424;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: normal;
+  cursor: pointer;
+  transition: border-color 0.2s ease, background-color 0.2s ease;
+}
+
+.gallery-tools .gallery-sort .gallery-sort-icon {
+  position: absolute;
+  top: 50%;
+  right: 15px;
+  transform: translateY(-50%);
+  pointer-events: none;
+  color: #242424;
+}
+
+.gallery-tools .gallery-sort select:hover {
+  border-color: #999b91;
+  background-color: #fafaf8;
+}
+
+.gallery-tools .gallery-sort select:focus-visible {
+  outline: 2px solid #777b69;
+  outline-offset: 3px;
+}
+
+@media (forced-colors: active) {
+  .gallery-tools .gallery-sort select { appearance: auto; padding-right: 12px; }
+  .gallery-tools .gallery-sort .gallery-sort-icon { display: none; }
+}
