@@ -1,4 +1,4 @@
-import express, { NextFunction, Request, Response } from "express";
+import express, { NextFunction, Request, RequestHandler, Response } from "express";
 import cors from "cors";
 import helmet from "helmet";
 import cookieParser from "cookie-parser";
@@ -47,7 +47,14 @@ if (!isVercel) {
   fs.mkdirSync(uploadDir, { recursive: true });
 }
 
-app.use(helmet({ crossOriginResourcePolicy: { policy: "cross-origin" } }));
+app.use(helmet({
+  crossOriginResourcePolicy: { policy: "cross-origin" },
+  contentSecurityPolicy: { directives: {
+    imgSrc: ["'self'", "data:", "blob:", "https:"],
+    connectSrc: ["'self'", "https://upload.imagekit.io", "https://ik.imagekit.io"],
+    workerSrc: ["'self'", "blob:"],
+  } },
+}));
 app.use(cors({
   origin: (requestOrigin, callback) => {
     if (!requestOrigin || allowedOrigins.includes(requestOrigin)) return callback(null, true);
@@ -81,9 +88,88 @@ app.set("trust proxy", process.env.TRUST_PROXY === "1" ? 1 : false);
 const httpsUrl = z.string().url().refine((value) => new URL(value).protocol === "https:", {
   message: "URL must use HTTPS.",
 });
-const uploadedImageUrl = z.string().regex(/^\/uploads\/[a-zA-Z0-9][a-zA-Z0-9._-]*\.webp$/, {
-  message: "Choose an image uploaded from your computer.",
+// ImageKit credentials are read only after the local .env has been loaded.
+const imagekitPublicKey = process.env.IMAGEKIT_PUBLIC_KEY?.trim() || "";
+const imagekitPrivateKey = process.env.IMAGEKIT_PRIVATE_KEY?.trim() || "";
+const imagekitEndpoint = (process.env.IMAGEKIT_URL_ENDPOINT || process.env.NEXT_PUBLIC_IMAGEKIT_URL_ENDPOINT || "").trim().replace(/\/+$/, "");
+const imagekitReady = Boolean(imagekitPublicKey && imagekitPrivateKey && /^https:\/\/ik\.imagekit\.io\/[a-zA-Z0-9_-]+$/.test(imagekitEndpoint));
+const imagekitFileIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/);
+
+function isOwnedImagekitUrl(value: string) {
+  if (!imagekitReady) return false;
+  try {
+    const url = new URL(value);
+    const endpoint = new URL(imagekitEndpoint);
+    return url.origin === endpoint.origin && !url.username && !url.password &&
+      !url.hash && url.pathname.startsWith(`${endpoint.pathname}/portfolio/`) &&
+      !decodeURIComponent(url.pathname).split("/").some((part) => part === ".." || part === ".");
+  } catch { return false; }
+}
+
+const uploadedImageUrl = z.string().refine((value) =>
+  /^\/uploads\/[a-zA-Z0-9][a-zA-Z0-9._-]*\.webp$/.test(value) || isOwnedImagekitUrl(value), {
+  message: "Choose an image uploaded to your portfolio storage.",
 });
+
+class HttpError extends Error {
+  constructor(public status: number, message: string) { super(message); }
+}
+
+async function imagekitRequest(resource: string, method = "GET") {
+  if (!imagekitReady) throw new HttpError(503, "ImageKit is not configured. Check the three environment variables.");
+  const response = await fetch(`https://api.imagekit.io/v1/${resource}`, {
+    method,
+    headers: { Authorization: `Basic ${Buffer.from(`${imagekitPrivateKey}:`).toString("base64")}` },
+    signal: AbortSignal.timeout(15000),
+  });
+  if (response.status === 404) return null;
+  if (!response.ok) {
+    console.error("ImageKit API failure:", method, response.status);
+    throw new HttpError(502, "ImageKit could not complete the request.");
+  }
+  return response.status === 204 || method === "DELETE" ? null : response.json();
+}
+
+const imagekitDetailsSchema = z.object({
+  fileId: imagekitFileIdSchema,
+  name: z.string(), filePath: z.string(), url: z.string().url(),
+  fileType: z.literal("image"), mime: z.enum(["image/jpeg", "image/png", "image/webp", "image/avif"]),
+  width: z.number().int().positive(), height: z.number().int().positive(), size: z.number().int().positive(),
+  isPrivateFile: z.boolean().optional(),
+  isPublished: z.boolean().optional(),
+});
+
+async function getImagekitPhoto(fileId: string, folder: "photos" | "covers") {
+  const raw = await imagekitRequest(`files/${encodeURIComponent(fileId)}/details`);
+  if (!raw) throw new HttpError(404, "ImageKit file not found.");
+  const parsed = imagekitDetailsSchema.safeParse(raw);
+  if (!parsed.success) throw new HttpError(400, "The uploaded file is not a supported image.");
+  const file = parsed.data;
+  if (file.fileId !== fileId || file.isPrivateFile || file.isPublished === false || !isOwnedImagekitUrl(file.url) ||
+      !file.filePath.startsWith(`/portfolio/${folder}/`) ||
+      !new URL(file.url).pathname.startsWith(`${new URL(imagekitEndpoint).pathname}/portfolio/${folder}/`)) {
+    throw new HttpError(400, "The image does not belong to the expected portfolio folder.");
+  }
+  if (file.size > 25 * 1024 * 1024) throw new HttpError(400, "Image exceeds the 25 MB upload limit.");
+  return file;
+}
+
+function transformedImageUrl(url: string, width: number, quality: number) {
+  const result = new URL(url);
+  result.searchParams.set("tr", `w-${width},q-${quality},f-auto`);
+  return result.toString();
+}
+
+// Reuse the existing unique string field so no Prisma schema change is required.
+// Cloud assets use their ImageKit ID; legacy local assets still use SHA-256.
+function cloudFileHash(fileId: string) { return `imagekit:${fileId}`; }
+
+const directPhotoSchema = z.object({
+  fileId: imagekitFileIdSchema,
+  originalName: z.string().trim().min(1).max(255).optional(),
+  title: z.string().trim().min(1).max(160).optional(),
+});
+const directPhotosSchema = z.object({ images: z.array(directPhotoSchema).min(1).max(20) });
 
 type AuthRequest = Request & { user?: { id: string; role: "SUPER_ADMIN" | "ADMIN" | "EDITOR"; email: string } };
 
@@ -122,6 +208,7 @@ function asyncRoute(handler: (req: AuthRequest, res: Response, next: NextFunctio
 }
 
 async function removeUploadedFiles(urls: Array<string | null | undefined>) {
+  if (isVercel) return;
   const resolvedUploadDir = path.resolve(uploadDir);
   for (const url of urls) {
     if (!url || !url.startsWith("/uploads/")) continue;
@@ -137,6 +224,28 @@ async function removeUploadedFiles(urls: Array<string | null | undefined>) {
       }
     }
   }
+}
+
+// Cloud files are deleted only on permanent trash deletion, not on soft delete.
+// Deletion follows the database transaction; log failures for manual cleanup.
+async function cleanupPhotograph(photo: { fileHash: string | null; originalUrl: string | null; displayUrl: string | null; thumbnailUrl: string | null }) {
+  if (photo.fileHash?.startsWith("imagekit:")) {
+    const fileId = photo.fileHash.slice("imagekit:".length);
+    if (!imagekitFileIdSchema.safeParse(fileId).success) return;
+    try {
+      const raw = await imagekitRequest(`files/${encodeURIComponent(fileId)}/details`);
+      if (!raw) return;
+      const file = imagekitDetailsSchema.parse(raw);
+      if (file.fileId !== fileId || !photo.originalUrl || new URL(file.url).pathname !== new URL(photo.originalUrl).pathname || !isOwnedImagekitUrl(file.url) || !file.filePath.startsWith("/portfolio/photos/")) {
+        throw new Error("ImageKit asset no longer matches the photograph record.");
+      }
+      await imagekitRequest(`files/${encodeURIComponent(fileId)}`, "DELETE");
+    } catch (error) {
+      console.error(`ImageKit cleanup failed for ${fileId}; remove manually if necessary:`, error);
+    }
+    return;
+  }
+  await removeUploadedFiles([photo.originalUrl, photo.displayUrl, photo.thumbnailUrl]);
 }
 
 const photoSchema = z.object({
@@ -163,15 +272,34 @@ const storage = multer({
   },
 });
 
-// Keep all existing routes, but prevent file operations on Vercel until
-// persistent object storage has been configured.
-function requirePersistentUploadStorage(_req: Request, res: Response, next: NextFunction) {
+// Existing multipart uploads remain available in standalone/local mode.
+// On Vercel the frontend MUST upload bytes directly to ImageKit.
+function localUploadOnly(_req: Request, res: Response, next: NextFunction) {
   if (isVercel) {
-    res.status(503).json({ error: "Persistent image storage must be configured for this deployment." });
+    res.status(400).json({ error: "Upload directly to ImageKit, then send JSON file IDs to this API." });
     return;
   }
   next();
 }
+
+// Skip multipart processing for cloud uploads (JSON requests).
+function uploadMiddleware(middleware: RequestHandler) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    if (req.is("application/json")) return next();
+    return localUploadOnly(req, res, () => middleware(req, res, next));
+  };
+}
+
+// A fresh, short-lived token is needed for every direct browser upload.
+// Uses the existing at_session cookie authentication, including editor access.
+app.get("/api/imagekit/auth", auth, rateLimit({ windowMs: 60 * 1000, max: 40 }), (_req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (!imagekitReady) return res.status(503).json({ error: "ImageKit configuration missing or invalid." });
+  const token = crypto.randomUUID();
+  const expire = Math.floor(Date.now() / 1000) + 300;
+  const signature = crypto.createHmac("sha1", imagekitPrivateKey).update(token + expire).digest("hex");
+  res.json({ token, expire, signature, publicKey: imagekitPublicKey });
+});
 
 // Test application startup independently of a database query.
 app.get("/api/ping", (_req, res) => {
@@ -402,7 +530,12 @@ app.get("/api/photos/:id", asyncRoute(async (req, res) => {
   res.json({ item: photo });
 }));
 
-app.post("/api/admin/cover-image", auth, requirePersistentUploadStorage, storage.single("image"), asyncRoute(async (req, res) => {
+app.post("/api/admin/cover-image", auth, uploadMiddleware(storage.single("image")), asyncRoute(async (req, res) => {
+  if (req.is("application/json")) {
+    const { fileId } = z.object({ fileId: imagekitFileIdSchema }).parse(req.body);
+    const file = await getImagekitPhoto(fileId, "covers");
+    return res.status(201).json({ url: transformedImageUrl(file.url, 2400, 88) });
+  }
   const file = req.file;
   if (!file || file.size === 0) {
     return res.status(400).json({ error: "Choose a JPEG, PNG, WebP, or AVIF image." });
@@ -416,7 +549,36 @@ app.post("/api/admin/cover-image", auth, requirePersistentUploadStorage, storage
   res.status(201).json({ url: `/uploads/${filename}` });
 }));
 
-app.post("/api/photos", auth, requirePersistentUploadStorage, storage.array("images", 20), asyncRoute(async (req, res) => {
+app.post("/api/photos", auth, uploadMiddleware(storage.array("images", 20)), asyncRoute(async (req, res) => {
+  if (req.is("application/json")) {
+    const { images } = directPhotosSchema.parse(req.body);
+    // Verify all submitted assets with ImageKit before writing photo records.
+    const verified = await Promise.all(images.map(async (image) => ({ image, file: await getImagekitPhoto(image.fileId, "photos") })));
+    const items = [];
+    for (const { image, file } of verified) {
+      const hash = cloudFileHash(file.fileId);
+      const existing = await prisma.photograph.findUnique({ where: { fileHash: hash } });
+      if (existing) continue;
+      const id = crypto.randomUUID();
+      const originalName = image.originalName || file.name;
+      const title = (image.title || path.parse(originalName).name.replace(/[-_]+/g, " ").trim() || "Untitled photograph").slice(0, 160);
+      try {
+        const item = await prisma.photograph.create({ data: {
+          title, slug: `${slugify(title)}-${id.slice(0, 6)}`, fileHash: hash, deletedAt: null,
+          originalUrl: file.url,
+          displayUrl: transformedImageUrl(file.url, 2400, 88),
+          thumbnailUrl: transformedImageUrl(file.url, 480, 78),
+          originalName, mimeType: file.mime, width: file.width, height: file.height, sizeBytes: file.size,
+        } });
+        items.push(item);
+      } catch (error) {
+        // A retry or concurrent request can race the unique fileHash constraint.
+        if ((error as { code?: string })?.code === "P2002" && await prisma.photograph.findUnique({ where: { fileHash: hash } })) continue;
+        throw error;
+      }
+    }
+    return res.status(201).json({ items, duplicatesSkipped: images.length - items.length });
+  }
   const files = req.files as Express.Multer.File[];
   if (!files?.length) return res.status(400).json({ error: "At least one image is required" });
   const items = [];
@@ -505,7 +667,7 @@ app.patch("/api/admin/trash/:id/restore", auth, asyncRoute(async (req, res) => {
   res.json({ item });
 }));
 
-app.delete("/api/admin/trash/:id", auth, requirePersistentUploadStorage, asyncRoute(async (req, res) => {
+app.delete("/api/admin/trash/:id", auth, asyncRoute(async (req, res) => {
   const id = routeId(req);
   const existing = await prisma.photograph.findUnique({ where: { id } });
   if (!existing) return res.status(404).json({ error: "Photograph not found" });
@@ -516,14 +678,14 @@ app.delete("/api/admin/trash/:id", auth, requirePersistentUploadStorage, asyncRo
     prisma.siteSettings.updateMany({ where: { heroPhotographId: id }, data: { heroPhotographId: null } }),
     prisma.photograph.delete({ where: { id } }),
   ]);
-  await removeUploadedFiles([existing.originalUrl, existing.displayUrl, existing.thumbnailUrl]);
+  await cleanupPhotograph(existing);
   res.status(204).send();
 }));
 
-app.delete("/api/admin/trash", auth, requirePersistentUploadStorage, asyncRoute(async (_req, res) => {
+app.delete("/api/admin/trash", auth, asyncRoute(async (_req, res) => {
   const trashed = await prisma.photograph.findMany({
     where: inTrash,
-    select: { id: true, originalUrl: true, displayUrl: true, thumbnailUrl: true },
+    select: { id: true, fileHash: true, originalUrl: true, displayUrl: true, thumbnailUrl: true },
   });
   if (!trashed.length) return res.json({ deleted: 0 });
   const ids = trashed.map((item) => item.id);
@@ -531,7 +693,7 @@ app.delete("/api/admin/trash", auth, requirePersistentUploadStorage, asyncRoute(
     prisma.siteSettings.updateMany({ where: { heroPhotographId: { in: ids } }, data: { heroPhotographId: null } }),
     prisma.photograph.deleteMany({ where: { id: { in: ids } } }),
   ]);
-  await removeUploadedFiles(trashed.flatMap((item) => [item.originalUrl, item.displayUrl, item.thumbnailUrl]));
+  for (const item of trashed) await cleanupPhotograph(item);
   res.json({ deleted: trashed.length });
 }));
 
@@ -608,6 +770,8 @@ if (serveLocalWeb) {
 }
 
 app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  if (error instanceof HttpError) return res.status(error.status).json({ error: error.message });
+  if (error instanceof multer.MulterError) return res.status(error.code === "LIMIT_FILE_SIZE" ? 413 : 400).json({ error: error.message });
   if (error instanceof z.ZodError) return res.status(400).json({ error: "Invalid request", details: error.issues });
   console.error(error);
   res.status(500).json({ error: "An unexpected server error occurred" });

@@ -21,6 +21,7 @@
     "node": ">=22"
   },
   "dependencies": {
+    "@imagekit/nodejs": "^7.15.0",
     "@prisma/client": "6.19.3",
     "bcryptjs": "^3.0.3",
     "cookie-parser": "^1.4.7",

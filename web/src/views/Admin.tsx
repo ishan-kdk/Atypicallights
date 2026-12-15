@@ -1,8 +1,9 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { DragEvent, FormEvent, ReactNode } from "react";
 import { Link, Navigate, NavLink, Route, Routes, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { UploadCloud } from "lucide-react";
 import { api } from "../utils/api";
+import { uploadPhotos, uploadCoverImage } from "../utils/uploadPhoto";
 
 type User = { id: string; name: string; email: string };
 type Photo = {
@@ -106,7 +107,14 @@ function secureUrl(value?: string | null) {
 }
 
 function uploadedImage(value?: string | null) {
-  return value && /^\/uploads\/[a-zA-Z0-9][a-zA-Z0-9._-]*\.webp$/.test(value) ? value : "";
+  if (!value) return "";
+  if (/^\/uploads\/[a-zA-Z0-9][a-zA-Z0-9._-]*\.webp$/.test(value)) return value;
+  try {
+    const url = new URL(value);
+    if (url.origin === "https://ik.imagekit.io" && !url.username && !url.password &&
+        !url.hash && /^\/[a-zA-Z0-9_-]+\/portfolio\/.+/.test(url.pathname)) return value;
+  } catch { /* Invalid URL. */ }
+  return "";
 }
 
 function AdminPage({ title, children, actions }: { title: string; children: ReactNode; actions?: ReactNode }) {
@@ -127,7 +135,13 @@ function Notice({ error, success }: { error?: string; success?: string }) {
 }
 
 function SettingsEditor({ children, onSubmit, saving }: { children: ReactNode; onSubmit: (event: FormEvent<HTMLFormElement>) => void; saving: boolean }) {
-  return <form className="admin-form" onSubmit={onSubmit}>{children}<button className="button" disabled={saving}>{saving ? "Saving…" : "Save changes"}</button></form>;
+  return <form className="admin-form" onSubmit={(event) => {
+    if (event.currentTarget.querySelector('[data-cover-uploading="true"]')) {
+      event.preventDefault();
+      return;
+    }
+    onSubmit(event);
+  }}>{children}<button className="button" disabled={saving}>{saving ? "Saving…" : "Save changes"}</button></form>;
 }
 
 function Admin() {
@@ -381,37 +395,48 @@ function PhotoUploadPanel({ onUploaded }: { onUploaded?: () => void }) {
   const [success, setSuccess] = useState("");
   const [dragging, setDragging] = useState(false);
 
+  const uploadLock = useRef(false);
+  const [progress, setProgress] = useState({ completed: 0, total: 0 });
+
   async function upload(files: FileList | File[]) {
     const selected = Array.from(files);
-    if (!selected.length) return;
-    setUploading(true);
+    if (!selected.length || uploadLock.current) return;
     setError("");
     setSuccess("");
-    const form = new FormData();
     if (selected.length > 20) {
       setError("Choose no more than 20 images at a time.");
-      setUploading(false);
       return;
     }
     const acceptedTypes = new Set(["image/jpeg", "image/png", "image/webp", "image/avif"]);
     const invalidFile = selected.find((file) => !acceptedTypes.has(file.type));
     if (invalidFile) {
       setError(`${invalidFile.name} is not a supported image. Use JPEG, PNG, WebP, or AVIF.`);
-      setUploading(false);
       return;
     }
-    selected.forEach((file) => form.append("images", file));
+    uploadLock.current = true;
+    setUploading(true);
+    setProgress({ completed: 0, total: selected.length });
+    let count = 0;
+    let duplicates = 0;
     try {
-      const response = await fetch("/api/photos", { method: "POST", body: form, credentials: "include" });
-      const result = await response.json().catch(() => ({ error: "Upload failed." }));
-      if (!response.ok) throw new Error(result.error || `Upload failed (${response.status}).`);
-      const count = Array.isArray(result.items) ? result.items.length : 0;
-      setSuccess(`${count} photograph${count === 1 ? "" : "s"} uploaded. ${result.duplicatesSkipped ? `${result.duplicatesSkipped} duplicate(s) skipped.` : ""}`);
-      onUploaded?.();
+      // Register each file immediately; keep earlier successes if a later upload fails.
+      for (const [index, file] of selected.entries()) {
+        try {
+          const result = await uploadPhotos([file]);
+          count += result.items.length;
+          duplicates += result.duplicatesSkipped || 0;
+          setProgress({ completed: index + 1, total: selected.length });
+        } catch (uploadError) {
+          throw new Error(`${file.name}: ${messageFrom(uploadError)}. ${count} photograph(s) saved before the error; ${selected.length - index - 1} file(s) not attempted.`);
+        }
+      }
+      setSuccess(`${count} photograph${count === 1 ? "" : "s"} uploaded. ${duplicates ? `${duplicates} duplicate(s) skipped.` : ""}`);
     } catch (uploadError) {
       setError(messageFrom(uploadError));
     } finally {
+      uploadLock.current = false;
       setUploading(false);
+      if (count > 0) onUploaded?.();
     }
   }
 
@@ -431,8 +456,9 @@ function PhotoUploadPanel({ onUploaded }: { onUploaded?: () => void }) {
       onDrop={onDrop}
       aria-label="Upload photographs">
       <UploadCloud size={34} aria-hidden="true" />
-      <h2>{uploading ? "Uploading photographs…" : "Drag photos here"}</h2>
-      <p>or choose images from your computer · JPEG, PNG, WebP, or AVIF · Up to 20 files</p>
+      <h2>{uploading ? `Uploading photographs… ${progress.completed}/${progress.total}` : "Drag photos here"}</h2>
+      {uploading && <progress aria-label="Photographs processed" value={progress.completed} max={progress.total} />}
+      <p>or choose images from your computer · JPEG, PNG, WebP, or AVIF · Up to 20 files · Automatically compressed</p>
       <label className="button" htmlFor={inputId}>{uploading ? "Please wait…" : "Choose from computer"}
         <input id={inputId} className="upload-file-input" type="file" multiple accept="image/jpeg,image/png,image/webp,image/avif"
           disabled={uploading} onChange={(event) => { void upload(event.target.files || []); event.target.value = ""; }} />
@@ -448,26 +474,26 @@ function ImageUploadField({ name, label, value, onChange }: { name: string; labe
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState("");
 
+  const uploadLock = useRef(false);
+
   async function upload(file?: File) {
-    if (!file) return;
+    if (!file || uploadLock.current) return;
     setError("");
     if (!["image/jpeg", "image/png", "image/webp", "image/avif"].includes(file.type)) {
       setError("Choose a JPEG, PNG, WebP, or AVIF image.");
       return;
     }
 
-    const form = new FormData();
-    form.append("image", file);
+    uploadLock.current = true;
     setUploading(true);
     try {
-      const response = await fetch("/api/admin/cover-image", { method: "POST", body: form, credentials: "include" });
-      const result = await response.json().catch(() => ({ error: "Image upload failed." }));
-      if (!response.ok) throw new Error(result.error || `Image upload failed (${response.status}).`);
+      const result = await uploadCoverImage(file);
       if (typeof result.url !== "string" || !uploadedImage(result.url)) throw new Error("The server returned an invalid image path.");
       onChange(result.url);
     } catch (uploadError) {
       setError(messageFrom(uploadError));
     } finally {
+      uploadLock.current = false;
       setUploading(false);
     }
   }
@@ -486,7 +512,7 @@ function ImageUploadField({ name, label, value, onChange }: { name: string; labe
         if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false);
       }}
       onDrop={onDrop}
-      aria-label={`${label} upload`}>
+      aria-label={`${label} upload`} data-cover-uploading={uploading}>
       <input type="hidden" name={name} value={value} />
       {value ? <img className="cover-image-preview" src={value} alt={`${label} preview`} /> : <UploadCloud size={28} aria-hidden="true" />}
       <p>{uploading ? "Uploading image…" : value ? "Drop a replacement image or choose another file." : "Drop an image here or choose a file."}</p>
@@ -495,7 +521,7 @@ function ImageUploadField({ name, label, value, onChange }: { name: string; labe
           <input id={inputId} className="upload-file-input" type="file" accept="image/jpeg,image/png,image/webp,image/avif"
             disabled={uploading} onChange={(event) => { void upload(event.target.files?.[0]); event.target.value = ""; }} />
         </label>
-        {value && <button className="table-action" type="button" onClick={() => onChange("")}>Remove image</button>}
+        {value && <button className="table-action" type="button" disabled={uploading} onClick={() => onChange("")}>Remove image</button>}
       </div>
       {error && <Notice error={error} />}
     </div>
@@ -865,11 +891,11 @@ function MessagesPage() {
 
 async function getSettings() {
   const response = await api<{ settings: Partial<Settings> }>("/api/settings");
-  return { ...emptySettings, ...response.settings, seoImageUrl: uploadedImage(response.settings.seoImageUrl) };
+  return { ...emptySettings, ...response.settings, seoImageUrl: uploadedImage(response.settings.seoImageUrl) || null };
 }
 
 async function saveSettings(settings: Settings) {
-  const response = await api<{ settings: Settings }>("/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+  const response = await api<{ settings: Settings }>("/api/settings", { method: "PUT", body: JSON.stringify({ ...settings, seoImageUrl: uploadedImage(settings.seoImageUrl) || null }) });
   return { ...emptySettings, ...response.settings };
 }
 
